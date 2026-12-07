@@ -60,6 +60,24 @@ public class PagingTests
         Assert.Equal(5, pages[0].Objects![0].Channels!.Count);
     }
 
+    [Theory]
+    [InlineData(5)]
+    [InlineData(300)]
+    public void Unmeasured_Pose_Flags_Survive_Paging(int channels)
+    {
+        var source = BigObject(channels);
+        source.OrientationUnmeasured = true;
+        source.PositionUnmeasured = true;
+
+        var tables = new DescriptorTables();
+        foreach (var page in DiscoveryPager.Paginate(Header, new[] { source }, generation: 2))
+            tables.Apply(Read(page));
+
+        var obj = tables.Current!.Objects["sim_car"];
+        Assert.True(obj.OrientationUnmeasured);
+        Assert.True(obj.PositionUnmeasured);
+    }
+
     [Fact]
     public void Large_Set_Pages_Within_Budget_And_Merges_Back()
     {
