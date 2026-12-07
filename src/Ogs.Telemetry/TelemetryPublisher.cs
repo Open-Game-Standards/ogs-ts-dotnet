@@ -64,6 +64,7 @@ public sealed class TelemetryPublisher : IDisposable
         public bool Boolean;
         public bool BoolValue;
         public bool BoolPushed;
+        public bool ZeroWhenUnknown;
     }
     readonly List<Binding> _bindings = new();
     readonly List<Schema.ChannelDescriptor> _descriptors = new();
@@ -77,6 +78,10 @@ public sealed class TelemetryPublisher : IDisposable
     string _host = "";
     bool _locked;
     ChannelHandle? _pauseChannel;
+    ChannelHandle? _inControlChannel;
+    Vector3 _position;
+    Quaternion _orientation = Quaternion.Identity;
+    List<(int start, int count)>? _motionPlan;
 
     // discovery environment (schema: "may be re-sent on change") — no
     // atmosphere until SetEnvironment declares one (game engines rarely
@@ -248,6 +253,16 @@ public sealed class TelemetryPublisher : IDisposable
     void ApplyEnvironment(float gravity, Vector3? gravityVector, bool atmosphere, float airDensity,
                           float temperature, float pressure, Schema.ContactMedium medium)
     {
+        if (!Finite.Number(gravity))
+        {
+            gravity = _envGravity;
+            gravityVector = _envGravityVector;
+        }
+        if (!Finite.Number(airDensity) || !Finite.Number(temperature) || !Finite.Number(pressure))
+        {
+            atmosphere = false;
+            airDensity = temperature = pressure = 0f;
+        }
         if (_envGravity == gravity && _envGravityVector == gravityVector &&
             _envAtmosphere == atmosphere &&
             _envAirDensity == airDensity && _envTemperature == temperature &&
@@ -351,6 +366,34 @@ public sealed class TelemetryPublisher : IDisposable
         SetChannel(_pauseChannel!, paused);
     }
 
+    public const string InControlChannelName = "session.inControl";
+
+    public void DeclareInControl()
+    {
+        if (_inControlChannel is not null) return;
+        LockCheck("DeclareInControl");
+        _inControlChannel = DeclareBooleanChannel(InControlChannelName,
+            "Player is controlling the primary object (C-11)");
+        SetChannel(_inControlChannel, InControl);
+    }
+
+    public bool InControl { get; private set; } = true;
+
+    public void SetInControl(bool inControl)
+    {
+        if (_inControlChannel is null)
+        {
+            if (_locked)
+                throw new InvalidOperationException(
+                    "SetInControl after the first Tick without DeclareInControl — " +
+                    "receivers cache descriptors by id, so declare the channel " +
+                    "before the first tick");
+            DeclareInControl();
+        }
+        InControl = inControl;
+        SetChannel(_inControlChannel!, inControl);
+    }
+
     public void AddWheel(string name, Vector3 offset, float radius,
                          bool driven, bool steered,
                          float stiffness = 65000f, float damping = 5000f)
@@ -360,20 +403,20 @@ public sealed class TelemetryPublisher : IDisposable
         {
             Id = (ushort)_drivePoints.Count,
             Name = name,
-            Offset = { X = offset.X, Y = offset.Y, Z = offset.Z },
+            Offset = { X = Finite.OrZero(offset.X), Y = Finite.OrZero(offset.Y), Z = Finite.OrZero(offset.Z) },
         };
         var wheel = dp.InitWheel();
-        wheel.Radius = radius; wheel.Driven = driven; wheel.Steered = steered;
+        wheel.Radius = Finite.OrZero(radius); wheel.Driven = driven; wheel.Steered = steered;
         var suspension = wheel.InitSuspension();
         suspension.Travel.Min = -0.05; suspension.Travel.Max = 0.15;
-        suspension.Stiffness = stiffness; suspension.Damping = damping;
+        suspension.Stiffness = Finite.OrZero(stiffness); suspension.Damping = Finite.OrZero(damping);
         _drivePoints.Add(dp);
     }
 
     ChannelHandle AddDescriptor(string name, Unit unit, string description,
                                 double min, double max, bool boolean)
     {
-        var b = new Binding { Id = _bindings.Count, Boolean = boolean };
+        var b = new Binding { Id = _bindings.Count, Boolean = boolean, ZeroWhenUnknown = IsForceOrVibration(name) };
         _bindings.Add(b);
         var descriptor = new Schema.ChannelDescriptor
         {
@@ -383,7 +426,7 @@ public sealed class TelemetryPublisher : IDisposable
             Description = description,
             Type = boolean ? Schema.ChannelType.Boolean : Schema.ChannelType.Number,
         };
-        if (!double.IsNaN(min) && !double.IsNaN(max))
+        if (Finite.Number(min) && Finite.Number(max))
         {
             var range = descriptor.InitRange();
             range.Min = min; range.Max = max;
@@ -391,6 +434,10 @@ public sealed class TelemetryPublisher : IDisposable
         _descriptors.Add(descriptor);
         return new ChannelHandle(b.Id, name, unit, boolean);
     }
+
+    static bool IsForceOrVibration(string name) =>
+        name.StartsWith("haptics.", StringComparison.Ordinal) ||
+        (name.StartsWith("ffb.", StringComparison.Ordinal) && !name.EndsWith(".travel", StringComparison.Ordinal));
 
     void LockCheck(string what)
     {
@@ -488,15 +535,15 @@ public sealed class TelemetryPublisher : IDisposable
     public void FireEvent(string name, float intensity = 1f, float duration = 0f,
                           Vector3? direction = null)
     {
-        if (Paused) return;
+        if (Paused || !Finite.Number(intensity)) return;
         var ev = new Schema.Event
         {
             Id = _nextEventId++,
             Name = name,
             Intensity = intensity,
-            Duration = duration,
+            Duration = Finite.OrZero(duration),
         };
-        if (direction is { } d)
+        if (direction is { } d && Finite.Vector(d))
         {
             var v = ev.InitDirection();
             v.X = d.X; v.Y = d.Y; v.Z = d.Z;
@@ -520,6 +567,7 @@ public sealed class TelemetryPublisher : IDisposable
     /// configured rate, independent of how often the host ticks.</summary>
     public void Tick(double nowSeconds)
     {
+        if (!Finite.Number(nowSeconds)) return;
         if (!_ticked) { _anchor = nowSeconds; _ticked = true; }
         _locked = true;
 
@@ -697,16 +745,21 @@ public sealed class TelemetryPublisher : IDisposable
         var obj = _motionParts![0].Objects![0];
         // an unbound position encodes as the origin and an unbound
         // orientation as identity (C-1: orientation is a unit quaternion)
-        var p = _getPosition?.Invoke() ?? default;
+        var sampledPosition = _getPosition?.Invoke() ?? default;
+        if (Finite.Vector(sampledPosition)) _position = sampledPosition;
+        var p = _position;
         obj.Position.X = p.X; obj.Position.Y = p.Y; obj.Position.Z = p.Z;
-        var q = _getOrientation?.Invoke() ?? Quaternion.Identity;
+        var sampledOrientation = _getOrientation?.Invoke() ?? Quaternion.Identity;
+        if (Finite.Rotation(sampledOrientation)) _orientation = sampledOrientation;
+        var q = _orientation;
         obj.Orientation.X = q.X; obj.Orientation.Y = q.Y;
         obj.Orientation.Z = q.Z; obj.Orientation.W = q.W;
         // C-11: nothing is measured while the simulation is stopped, and a
         // derivative across the pause boundary is meaningless
-        if (_getBodyDynamics is not null && !Paused)
+        var dynamics = _getBodyDynamics is not null && !Paused && InControl
+            ? _getBodyDynamics() : default((Vector3 specificForce, Vector3 angularVelocityRadS)?);
+        if (dynamics is var (sf, av) && Finite.Vector(sf) && Finite.Vector(av))
         {
-            var (sf, av) = _getBodyDynamics();
             var bd = obj.InitBodyDynamics();
             bd.SpecificForce.X = sf.X; bd.SpecificForce.Y = sf.Y; bd.SpecificForce.Z = sf.Z;
             bd.AngularVelocity.X = av.X; bd.AngularVelocity.Y = av.Y; bd.AngularVelocity.Z = av.Z;
@@ -715,9 +768,9 @@ public sealed class TelemetryPublisher : IDisposable
 
         // C-12: local gravity describes its own frame only, so it rides
         // every motion frame while bound
-        if (_getLocalGravity is not null)
+        var localGravity = _getLocalGravity?.Invoke();
+        if (localGravity is { } local && Finite.Vector(local))
         {
-            var local = _getLocalGravity();
             var g = obj.LocalGravity.InitVector();
             g.X = local.X; g.Y = local.Y; g.Z = local.Z;
         }
@@ -725,22 +778,37 @@ public sealed class TelemetryPublisher : IDisposable
 
         // v1 streams all declared channels each tick; the schema permits
         // sending only changed values once senders have hundreds of channels.
-        var values = _motionValues!;
-        for (int i = 0; i < _bindings.Count; i++)
+        for (int part = 0; part < _motionParts.Count; part++)
         {
-            var b = _bindings[i];
-            if (b.Boolean)
-                values[i].Boolean = b.Get is not null
-                    ? b.Get() != 0.0
-                    : b.BoolValue;
-            else
-                values[i].Number = (float)(b.Get is not null
-                    ? (b.Convert is not null ? b.Convert(b.Get()) : b.Get())
-                    : b.Pushed);
+            var (start, count) = _motionPlan![part];
+            var channels = _motionParts[part].Objects![0].Channels!;
+            channels.Clear();
+            for (int i = start; i < start + count; i++)
+                if (TrySample(_bindings[i], _motionValues![i]))
+                    channels.Add(_motionValues[i]);
         }
 
         foreach (var part in _motionParts) part.Timestamp = nowSeconds - _anchor;
         return _motionParts;
+    }
+
+    static bool TrySample(Binding b, Schema.ChannelValue value)
+    {
+        if (b.Boolean)
+        {
+            value.Boolean = b.Get is not null ? b.Get() != 0.0 : b.BoolValue;
+            return true;
+        }
+        float number = (float)(b.Get is not null
+            ? (b.Convert is not null ? b.Convert(b.Get()) : b.Get())
+            : b.Pushed);
+        if (!Finite.Number(number))
+        {
+            if (!b.ZeroWhenUnknown) return false;
+            number = 0f;
+        }
+        value.Number = number;
+        return true;
     }
 
     // (Re)builds the cached part graphs: one value per binding, split into
@@ -763,6 +831,7 @@ public sealed class TelemetryPublisher : IDisposable
             new Schema.MotionFrame { Timestamp = 1, Objects = new List<Schema.MotionObject> { probe0 } },
             new Schema.MotionFrame { Timestamp = 1, Objects = new List<Schema.MotionObject> { probeLater } });
 
+        _motionPlan = plan.ToList();
         bool parts = plan.Count > 1;
         _motionParts = new List<Schema.MotionFrame>(plan.Count);
         for (int p = 0; p < plan.Count; p++)

@@ -103,12 +103,22 @@ Senders name their instance with `SetInstance(label, host)`; declared
 channels carry their value type, and `DescriptorTables.Channel.Accepts`
 drops values whose variant differs from it.
 
-Pause ([CONVENTIONS C-11](https://github.com/Open-Game-Standards/OGS-Telemetry-Standard/blob/main/CONVENTIONS.md#c-11-pause)): hosts that can tell when their game is paused call
+Pause ([CONVENTIONS C-11](https://github.com/Open-Game-Standards/OGS-Telemetry-Standard/blob/main/CONVENTIONS.md#c-11-pause-and-control)): hosts that can tell when their game is paused call
 `DeclarePause()` during setup and `SetPaused(bool)` as the state changes,
 and keep calling `Tick` on a real-time clock while paused. Motion frames
 keep flowing with the frozen pose, `session.paused` set and no dynamics,
 so receivers bring hardware to rest instead of reading the silence as a
 dead session. The engine plugins do all of this for you.
+
+Control (same rule): hosts that can tell when the player isn't controlling
+the object (menus, loading, destroyed, spectating) call `DeclareInControl()`
+during setup and `SetInControl(bool)` as the state changes, and keep calling
+`Tick`. Motion frames carry `session.inControl` and no dynamics while it's
+false. Events still go out. Reset a `BodyDynamicsDeriver` when control returns.
+
+NaN and infinity never reach the wire. A channel without a finite value is
+left out of that frame (`haptics.*` and `ffb.*` send 0), and a non-finite
+pose holds the last finite one.
 
 Gravity ([CONVENTIONS C-12](https://github.com/Open-Game-Standards/OGS-Telemetry-Standard/blob/main/CONVENTIONS.md#c-12-gravity)): discovery declares standard gravity along world −Y
 unless told otherwise. `SetGravity(Vector3)` (or the `SetEnvironment`

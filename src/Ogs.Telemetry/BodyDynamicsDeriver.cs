@@ -98,7 +98,7 @@ public sealed class BodyDynamicsDeriver
     Vector3 _prevVelocity;
     Quaternion _prevOrientation;
     Vector3 _filteredAccel;
-    double _prevTime = double.NaN;
+    double _prevTime;
     bool _hasHistory;
     bool _needsVelocitySeed; // next sample seeds _prevVelocity instead of differencing
     bool _pendingTeleport; // no-velocity path: one strike is accel onset, two is a teleport
@@ -118,7 +118,9 @@ public sealed class BodyDynamicsDeriver
     public void Sample(double time, Vector3 position, Quaternion orientation,
                        bool hasVelocity = false, Vector3 engineVelocity = default)
     {
-        if (!_hasHistory || double.IsNaN(_prevTime))
+        if (!Finite.Pose(time, position, orientation)) return;
+        if (hasVelocity && !Finite.Vector(engineVelocity)) hasVelocity = false;
+        if (!_hasHistory)
         {
             Reset(position, orientation, time);
             return;
@@ -248,6 +250,11 @@ public sealed class BodyDynamicsDeriver
     /// frame, zero angular velocity.</summary>
     public void Reset(Vector3 position, Quaternion orientation, double time)
     {
+        if (!Finite.Pose(time, position, orientation))
+        {
+            _hasHistory = false;
+            return;
+        }
         SpecificForce = RotateByInverse(orientation, -GravityVector);
         AngularVelocity = default;
         _prevPosition = position;
